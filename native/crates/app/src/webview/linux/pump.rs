@@ -266,6 +266,9 @@ fn newest(armed: &std::sync::mpsc::Receiver<Vec<libc::pollfd>>, mut first: Optio
 
 #[cfg(test)]
 mod tests {
+    use gtk::glib;
+    use gtk::glib::translate::ToGlibPtr;
+
     use super::{Doorbell, IDLE_PUMP_INTERVAL};
     use gtk::glib;
     use gtk::glib::translate::ToGlibPtr;
@@ -309,6 +312,49 @@ mod tests {
         let interval = std::time::Duration::from_millis(8);
         assert_eq!(super::pump_interval(true, interval), IDLE_PUMP_INTERVAL);
         assert_eq!(super::pump_interval(false, interval), interval);
+    }
+
+    /// A GLib source that counts its prepares not yet followed by a check, as GDK's Wayland source holds its announced
+    /// read of the display between the two.
+    #[repr(C)]
+    struct Announcing {
+        source: glib::ffi::GSource,
+        announced: i32,
+        prepared: i32,
+    }
+
+    unsafe extern "C" fn announce(source: *mut glib::ffi::GSource, timeout: *mut i32) -> glib::ffi::gboolean {
+        // SAFETY: GLib passes the `Announcing` made below and a live out-parameter.
+        unsafe {
+            *timeout = -1;
+            (*source.cast::<Announcing>()).announced += 1;
+            (*source.cast::<Announcing>()).prepared += 1;
+        }
+        glib::ffi::GFALSE
+    }
+
+    unsafe extern "C" fn withdraw(source: *mut glib::ffi::GSource) -> glib::ffi::gboolean {
+        // SAFETY: as in `announce`.
+        unsafe { (*source.cast::<Announcing>()).announced -= 1 };
+        glib::ffi::GFALSE
+    }
+
+    #[test]
+    fn reading_glibs_poll_leaves_no_source_prepared_without_its_check() {
+        let context = glib::MainContext::new();
+        let mut functions = glib::ffi::GSourceFuncs { prepare: Some(announce), check: Some(withdraw), dispatch: None, finalize: None, closure_callback: None, closure_marshal: None };
+        // SAFETY: `functions` outlives the source, destroyed below; GLib allocates and zeroes the size asked for, whose
+        // first field is the GSource, and this thread alone uses the context.
+        unsafe {
+            let source = glib::ffi::g_source_new(&mut functions, size_of::<Announcing>() as u32);
+            glib::ffi::g_source_attach(source, context.to_glib_none().0);
+            let poll = super::glib_poll(&context).unwrap();
+            let Announcing { announced, prepared, .. } = std::ptr::read(source.cast::<Announcing>());
+            glib::ffi::g_source_destroy(source);
+            glib::ffi::g_source_unref(source);
+            assert!(!poll.ready);
+            assert_eq!((prepared, announced), (1, 0));
+        }
     }
 
     #[test]
