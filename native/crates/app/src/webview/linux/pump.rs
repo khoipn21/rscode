@@ -130,21 +130,19 @@ fn glib_poll(context: &glib::MainContext) -> Option<GlibPoll> {
         // live out-parameter. A source prepare finds ready is flagged, and the check below counts it.
         unsafe { glib::ffi::g_main_context_prepare(raw, &mut priority) };
         let mut timeout = -1;
-        fds.resize(fds.capacity(), glib::ffi::GPollFD { fd: 0, events: 0, revents: 0 });
-        loop {
+        let count = loop {
             // SAFETY: as above; `fds` holds `fds.len()` entries GLib writes at most that many of, and returns how many
             // it has, more than that when they did not fit.
             let count = unsafe { glib::ffi::g_main_context_query(raw, priority, &mut timeout, fds.as_mut_ptr(), fds.len() as i32) }.max(0) as usize;
             if count <= fds.len() {
-                fds.truncate(count);
-                break;
+                break count;
             }
             fds.resize(count, glib::ffi::GPollFD { fd: 0, events: 0, revents: 0 });
-        }
-        // SAFETY: as above, `priority` is the one prepare gave, and `fds` holds the `fds.len()` entries query wrote.
-        if unsafe { glib::ffi::g_main_context_check(raw, priority, fds.as_mut_ptr(), fds.len() as i32) } == glib::ffi::GFALSE {
+        };
+        // SAFETY: as above, `priority` is the one prepare gave, and query wrote `count` entries into `fds`.
+        if unsafe { glib::ffi::g_main_context_check(raw, priority, fds.as_mut_ptr(), count as i32) } == glib::ffi::GFALSE {
             // GLib's G_IO_* condition bits are poll(2)'s on Linux.
-            let fds = fds.iter().map(|fd| libc::pollfd { fd: fd.fd, events: fd.events as libc::c_short, revents: 0 }).collect();
+            let fds = fds[..count].iter().map(|fd| libc::pollfd { fd: fd.fd, events: fd.events as libc::c_short, revents: 0 }).collect();
             return Some(GlibPoll { fds, timeout: u64::try_from(timeout).ok().map(Duration::from_millis), dispatched });
         }
         // SAFETY: as above, after a check that found sources ready, as `g_main_context_iterate` dispatches them.
@@ -270,9 +268,6 @@ mod tests {
     use gtk::glib::translate::ToGlibPtr;
 
     use super::{Doorbell, IDLE_PUMP_INTERVAL};
-    use gtk::glib;
-    use gtk::glib::translate::ToGlibPtr;
-    use std::os::fd::AsRawFd;
 
     /// A pipe whose read end the doorbell polls, and its write end.
     fn pipe() -> (std::os::fd::OwnedFd, std::os::fd::OwnedFd) {
@@ -314,20 +309,21 @@ mod tests {
         assert_eq!(super::pump_interval(false, interval), interval);
     }
 
-    /// A GLib source that counts its prepares not yet followed by a check, as GDK's Wayland source holds its announced
-    /// read of the display between the two.
+    /// Like GDK's Wayland source, hold one announced read until check, even if prepare runs again first.
     #[repr(C)]
     struct Announcing {
         source: glib::ffi::GSource,
-        announced: i32,
+        announced: bool,
         prepared: i32,
+        pending: bool,
+        dispatched: i32,
     }
 
     unsafe extern "C" fn announce(source: *mut glib::ffi::GSource, timeout: *mut i32) -> glib::ffi::gboolean {
         // SAFETY: GLib passes the `Announcing` made below and a live out-parameter.
         unsafe {
             *timeout = -1;
-            (*source.cast::<Announcing>()).announced += 1;
+            (*source.cast::<Announcing>()).announced = true;
             (*source.cast::<Announcing>()).prepared += 1;
         }
         glib::ffi::GFALSE
@@ -335,26 +331,69 @@ mod tests {
 
     unsafe extern "C" fn withdraw(source: *mut glib::ffi::GSource) -> glib::ffi::gboolean {
         // SAFETY: as in `announce`.
-        unsafe { (*source.cast::<Announcing>()).announced -= 1 };
+        let source = unsafe { &mut *source.cast::<Announcing>() };
+        source.announced = false;
+        if source.pending { glib::ffi::GTRUE } else { glib::ffi::GFALSE }
+    }
+
+    unsafe extern "C" fn dispatch(source: *mut glib::ffi::GSource, _: glib::ffi::GSourceFunc, _: glib::ffi::gpointer) -> glib::ffi::gboolean {
+        // SAFETY: as in `announce`. The ready source runs once and is removed.
+        unsafe { (*source.cast::<Announcing>()).dispatched += 1 };
         glib::ffi::GFALSE
+    }
+
+    fn announcing_sources(context: &glib::MainContext, ready_priority: Option<i32>) -> (super::GlibPoll, i32, bool, i32) {
+        use std::os::fd::AsRawFd;
+        let (read, _write) = pipe();
+        let mut fd = glib::ffi::GPollFD { fd: read.as_raw_fd(), events: glib::ffi::G_IO_IN as u16, revents: 0 };
+        let mut functions = glib::ffi::GSourceFuncs { prepare: Some(announce), check: Some(withdraw), dispatch: Some(dispatch), finalize: None, closure_callback: None, closure_marshal: None };
+        // SAFETY: `functions` and `fd` outlive both sources; GLib zeroes each `Announcing` starting with
+        // its GSource. We retain a reference even if dispatch detaches a source. Only this thread runs the context.
+        unsafe {
+            let display = glib::ffi::g_source_new(&mut functions, size_of::<Announcing>() as u32);
+            glib::ffi::g_source_add_poll(display, &mut fd);
+            glib::ffi::g_source_attach(display, context.to_glib_none().0);
+            let ready = ready_priority.map(|priority| {
+                let source = glib::ffi::g_source_new(&mut functions, size_of::<Announcing>() as u32);
+                (*source.cast::<Announcing>()).pending = true;
+                glib::ffi::g_source_set_priority(source, priority);
+                glib::ffi::g_source_attach(source, context.to_glib_none().0);
+                source
+            });
+            let poll = super::glib_poll(context).unwrap();
+            let display_state = &*display.cast::<Announcing>();
+            let (prepared, announced) = (display_state.prepared, display_state.announced);
+            let dispatched = ready.map_or(0, |source| (*source.cast::<Announcing>()).dispatched);
+            for source in [Some(display), ready].into_iter().flatten() {
+                glib::ffi::g_source_destroy(source);
+                glib::ffi::g_source_unref(source);
+            }
+            assert!(poll.fds.iter().any(|entry| entry.fd == read.as_raw_fd() && entry.events == libc::POLLIN));
+            (poll, prepared, announced, dispatched)
+        }
     }
 
     #[test]
     fn reading_glibs_poll_leaves_no_source_prepared_without_its_check() {
-        let context = glib::MainContext::new();
-        let mut functions = glib::ffi::GSourceFuncs { prepare: Some(announce), check: Some(withdraw), dispatch: None, finalize: None, closure_callback: None, closure_marshal: None };
-        // SAFETY: `functions` outlives the source, destroyed below; GLib allocates and zeroes the size asked for, whose
-        // first field is the GSource, and this thread alone uses the context.
-        unsafe {
-            let source = glib::ffi::g_source_new(&mut functions, size_of::<Announcing>() as u32);
-            glib::ffi::g_source_attach(source, context.to_glib_none().0);
-            let poll = super::glib_poll(&context).unwrap();
-            let Announcing { announced, prepared, .. } = std::ptr::read(source.cast::<Announcing>());
-            glib::ffi::g_source_destroy(source);
-            glib::ffi::g_source_unref(source);
-            assert!(!poll.ready);
-            assert_eq!((prepared, announced), (1, 0));
-        }
+        let (poll, prepared, announced, _) = announcing_sources(&glib::MainContext::new(), None);
+        assert!(!poll.dispatched);
+        assert_eq!((prepared, announced), (1, false));
+    }
+
+    #[test]
+    fn the_pump_runs_a_source_its_check_finds_ready_before_it_waits() {
+        let (poll, _, announced, dispatched) = announcing_sources(&glib::MainContext::new(), Some(glib::ffi::G_PRIORITY_DEFAULT));
+        assert!(poll.dispatched, "the pump runs again at once to upload what it painted");
+        assert_eq!(dispatched, 1);
+        assert!(!announced);
+    }
+
+    #[test]
+    fn the_pump_gives_back_a_read_intent_behind_a_ready_source_of_higher_priority() {
+        let (poll, prepared, announced, dispatched) = announcing_sources(&glib::MainContext::new(), Some(glib::ffi::G_PRIORITY_HIGH));
+        assert!(!announced, "a ready source of higher priority left the display's read intent held across the wait");
+        assert!(poll.dispatched);
+        assert_eq!((prepared, dispatched), (2, 1));
     }
 
     #[test]
@@ -383,124 +422,5 @@ mod tests {
         assert!(!rings(&mut doorbell, std::time::Duration::from_millis(30)), "the replaced set rings nothing");
         write_byte(&new_write);
         assert!(rings(&mut doorbell, std::time::Duration::from_secs(2)));
-    }
-
-    /// A GLib source that holds a read intent from its prepare to its check, as GDK's Wayland event source does on its
-    /// display (gdk/wayland/gdkeventsource.c), polling a pipe's read end; `pending` makes its check find it ready.
-    #[repr(C)]
-    struct ReadIntent {
-        source: glib::ffi::GSource,
-        poll: glib::ffi::GPollFD,
-        reading: bool,
-        pending: bool,
-        dispatched: u32,
-    }
-
-    static READ_INTENT: glib::ffi::GSourceFuncs = glib::ffi::GSourceFuncs {
-        prepare: Some(read_intent_prepare),
-        check: Some(read_intent_check),
-        dispatch: Some(read_intent_dispatch),
-        finalize: None,
-        closure_callback: None,
-        closure_marshal: None,
-    };
-
-    unsafe extern "C" fn read_intent_prepare(source: *mut glib::ffi::GSource, timeout: *mut std::ffi::c_int) -> glib::ffi::gboolean {
-        // SAFETY: GLib passes the `ReadIntent` `read_intent` made, on the thread that owns its context, and a live
-        // timeout out-parameter.
-        unsafe {
-            *timeout = -1;
-            (*source.cast::<ReadIntent>()).reading = true;
-        }
-        glib::ffi::GFALSE
-    }
-
-    unsafe extern "C" fn read_intent_check(source: *mut glib::ffi::GSource) -> glib::ffi::gboolean {
-        // SAFETY: as in `read_intent_prepare`.
-        let source = unsafe { &mut *source.cast::<ReadIntent>() };
-        source.reading = false;
-        if source.pending { glib::ffi::GTRUE } else { glib::ffi::GFALSE }
-    }
-
-    unsafe extern "C" fn read_intent_dispatch(source: *mut glib::ffi::GSource, _: glib::ffi::GSourceFunc, _: glib::ffi::gpointer) -> glib::ffi::gboolean {
-        // SAFETY: as in `read_intent_prepare`.
-        let source = unsafe { &mut *source.cast::<ReadIntent>() };
-        source.pending = false;
-        source.dispatched += 1;
-        glib::ffi::GTRUE
-    }
-
-    /// A `ReadIntent` on `context` at `priority`, polling `fd`; `drop_read_intent` destroys it.
-    fn read_intent(context: &glib::MainContext, fd: &std::os::fd::OwnedFd, priority: i32) -> *mut ReadIntent {
-        // SAFETY: `READ_INTENT` is static and GLib only reads it; the size is `ReadIntent`'s, which starts with its
-        // `GSource`, and GLib zeroes the rest, a valid `ReadIntent`. The poll record lives in the source, which GLib
-        // keeps alive while it is attached.
-        unsafe {
-            let source = glib::ffi::g_source_new(std::ptr::addr_of!(READ_INTENT).cast_mut(), std::mem::size_of::<ReadIntent>() as u32).cast::<ReadIntent>();
-            (*source).poll = glib::ffi::GPollFD { fd: fd.as_raw_fd(), events: glib::ffi::G_IO_IN as u16, revents: 0 };
-            glib::ffi::g_source_add_poll(source.cast(), std::ptr::addr_of_mut!((*source).poll));
-            glib::ffi::g_source_set_priority(source.cast(), priority);
-            glib::ffi::g_source_attach(source.cast(), context.to_glib_none().0);
-            source
-        }
-    }
-
-    fn drop_read_intent(source: *mut ReadIntent) {
-        // SAFETY: `source` came from `read_intent`, which holds the reference given back here.
-        unsafe {
-            glib::ffi::g_source_destroy(source.cast());
-            glib::ffi::g_source_unref(source.cast());
-        }
-    }
-
-    #[test]
-    fn the_pump_gives_back_the_read_intent_a_source_takes_in_prepare() {
-        let context = glib::MainContext::new();
-        let (read, _write) = pipe();
-        let source = read_intent(&context, &read, glib::ffi::G_PRIORITY_DEFAULT);
-        let poll = super::glib_poll(&context).unwrap();
-        // SAFETY: `source` lives until `drop_read_intent`, and only this thread touches it.
-        let reading = unsafe { (*source).reading };
-        assert!(!reading, "the read intent outlived the pump's run, so GTK's next roundtrip waits for it forever (rscode#856)");
-        assert!(!poll.dispatched);
-        assert!(poll.fds.iter().any(|fd| fd.fd == read.as_raw_fd() && fd.events == libc::POLLIN), "the doorbell still polls the source's fd");
-        drop_read_intent(source);
-    }
-
-    #[test]
-    fn the_pump_runs_a_source_its_check_finds_ready_before_it_waits() {
-        let context = glib::MainContext::new();
-        let (read, _write) = pipe();
-        let source = read_intent(&context, &read, glib::ffi::G_PRIORITY_DEFAULT);
-        // SAFETY: as in the test above.
-        unsafe { (*source).pending = true };
-        assert!(super::glib_poll(&context).unwrap().dispatched, "the pump runs again at once to upload what it painted");
-        // SAFETY: as in the test above.
-        let (dispatched, reading) = unsafe { ((*source).dispatched, (*source).reading) };
-        assert_eq!(dispatched, 1);
-        assert!(!reading);
-        drop_read_intent(source);
-    }
-
-    #[test]
-    fn the_pump_gives_back_a_read_intent_behind_a_ready_source_of_higher_priority() {
-        let context = glib::MainContext::new();
-        let (read, _write) = pipe();
-        let (urgent_read, _urgent_write) = pipe();
-        let display = read_intent(&context, &read, glib::ffi::G_PRIORITY_DEFAULT);
-        let urgent = read_intent(&context, &urgent_read, glib::ffi::G_PRIORITY_HIGH);
-        // SAFETY: as in the tests above.
-        unsafe { (*urgent).pending = true };
-        assert!(super::glib_poll(&context).unwrap().dispatched);
-        // GLib's check stops at the first priority below a ready source's: the round the urgent source is ready in skips
-        // the display's check, and only the round after its dispatch gives the intent back.
-        // SAFETY: as in the tests above.
-        let reading = unsafe { (*display).reading };
-        assert!(!reading, "a ready source of higher priority left the display's read intent held across the wait");
-        // SAFETY: as in the tests above.
-        let dispatched = unsafe { (*urgent).dispatched };
-        assert_eq!(dispatched, 1);
-        drop_read_intent(urgent);
-        drop_read_intent(display);
     }
 }
